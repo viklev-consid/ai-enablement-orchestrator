@@ -3,10 +3,40 @@
 Each agent is a TypeScript async function with the signature:
 
 ```typescript
-async function run<AgentName>Agent(state: WorkflowState, client: Anthropic): Promise<void>
+async function run<AgentName>Agent(state: WorkflowState): Promise<void>
 ```
 
-Agents read context from `state`, call the Claude API, and write results back to `state`. They never call other agents or read files directly.
+Agents read context from `state`, call the LLM via the Vercel AI SDK's `generateObject()` (see [ADR-0007](docs/ADR/0007-generateObject-over-generateText.md)), and write results back to `state`. They never call other agents.
+
+Conventions (see `CLAUDE.md` and the linked ADRs):
+
+- **No LLM client parameter.** Agents call `getModel()` from `src/config/models.ts` ([ADR-0001](docs/ADR/0001-use-vercel-ai-sdk-and-gateway.md)).
+- **System prompts** live in `src/config/prompts.ts`, never inline in agent files.
+- **Structured output only.** Every LLM call uses `generateObject({ schema })` with a Zod schema from `src/orchestrator/schemas.ts`.
+- **Direct filesystem access.** The Discovery agent (and any future agent that needs files) uses `fs/promises` and `glob` directly — no `tools/` abstraction layer ([ADR-0004](docs/ADR/0004-agents-read-filesystem-directly.md)).
+- **Failure handling.** Agents throw `LLMValidationError` or `AgentFailedError` on failure (see [ADR-0005](docs/ADR/0005-named-error-factory.md)); the workflow's `safeAgent` wrapper records the failure and continues ([ADR-0009](docs/ADR/0009-graceful-degradation.md)). Discovery is the sole exception — its failure aborts the run.
+
+### Standard agent skeleton
+
+```typescript
+// src/agents/example.ts
+import { generateObject } from 'ai'
+import { z } from 'zod'
+import { WorkflowState } from '../orchestrator/state'
+import { FindingSchema } from '../orchestrator/schemas'
+import { getModel } from '../config/models'
+import { EXAMPLE_SYSTEM_PROMPT, buildExamplePrompt } from '../config/prompts'
+
+export async function runExampleAgent(state: WorkflowState): Promise<void> {
+  const { object } = await generateObject({
+    model: getModel(),
+    schema: z.object({ findings: z.array(FindingSchema) }),
+    system: EXAMPLE_SYSTEM_PROMPT,
+    prompt: buildExamplePrompt(state),
+  })
+  state.exampleFindings = object.findings
+}
+```
 
 ---
 
@@ -15,23 +45,22 @@ Agents read context from `state`, call the Claude API, and write results back to
 **File:** `src/agents/discovery.ts`
 
 **Responsibility:**
-Scan the repository and build a structured inventory of what exists. This is the only agent that uses filesystem tools directly — all other agents receive pre-extracted content via state.
+Scan the repository and build a structured inventory of what exists. The Discovery agent is the only agent that always reads the filesystem directly. It is deterministic by default and may be augmented with optional LLM summarisation (see [ADR-0008](docs/ADR/0008-discovery-deterministic-with-optional-llm.md)).
 
 **Input from state:**
 - `state.repoPath`
 
-**Tools used:**
-- `glob.ts` — discover files by pattern
-- `projectParser.ts` — parse package.json, tsconfig.json etc.
-- `fileReader.ts` — read README and key config files
+**Implementation:**
+- Uses `fs/promises` and `glob` directly to enumerate solution/project/test/config/pipeline/docker/documentation files.
+- Detects languages and frameworks from manifest files (e.g. `package.json`, `tsconfig.json`).
+- Builds a directory tree string, truncated to ≤500 lines.
+- When `options.summarise === true`, makes a single `generateText()` call to add a short narrative summary to the inventory.
 
 **Output to state:**
 - `state.inventory` — full `RepositoryInventory` object
 
-**Notes:**
-- Runs deterministically — minimal or no LLM involvement
-- Should complete quickly; provides the foundation for all other agents
-- Directory tree should be truncated if very large (>500 lines)
+**Failure mode:**
+- Fatal. Throws `DiscoveryFailedError`; the workflow does not continue.
 
 ---
 
@@ -45,7 +74,10 @@ Analyse the structural organisation of the codebase. Identify layering, module b
 **Input from state:**
 - `state.inventory.directoryTree`
 - `state.inventory.projectFiles`
-- Selected source files (entry points, key modules)
+- A small sample of source files (entry points, key modules), read by the agent on demand.
+
+**LLM call:**
+- `generateObject({ schema: z.object({ findings: z.array(FindingSchema) }) })`
 
 **Output to state:**
 - `state.architectureFindings` — array of `Finding`
@@ -66,9 +98,12 @@ Analyse the structural organisation of the codebase. Identify layering, module b
 Identify security risks in code and configuration. Flag potential secrets, insecure patterns, and misconfigured dependencies.
 
 **Input from state:**
-- `state.inventory.configFiles` (read and injected)
-- Selected source files (auth, API, middleware)
+- `state.inventory.configFiles` (read by the agent)
+- A sample of source files (auth, API, middleware), read by the agent on demand
 - `state.inventory.projectFiles` (for dependency info)
+
+**LLM call:**
+- `generateObject({ schema: z.object({ findings: z.array(FindingSchema) }) })`
 
 **Output to state:**
 - `state.securityFindings` — array of `Finding`
@@ -90,8 +125,11 @@ Identify security risks in code and configuration. Flag potential secrets, insec
 Assess general code health — naming consistency, duplication, complexity, and maintainability signals.
 
 **Input from state:**
-- Selected source files (a representative sample)
+- A representative sample of source files (read by the agent)
 - `state.inventory.directoryTree`
+
+**LLM call:**
+- `generateObject({ schema: z.object({ findings: z.array(FindingSchema) }) })`
 
 **Output to state:**
 - `state.codeQualityFindings` — array of `Finding`
@@ -113,9 +151,12 @@ Assess general code health — naming consistency, duplication, complexity, and 
 Evaluate the test strategy and test maturity of the project.
 
 **Input from state:**
-- `state.inventory.testFiles` (read and injected)
-- `state.inventory.pipelineFiles` (read and injected)
+- `state.inventory.testFiles` (read by the agent)
+- `state.inventory.pipelineFiles` (read by the agent)
 - `state.inventory.projectFiles`
+
+**LLM call:**
+- `generateObject({ schema: z.object({ findings: z.array(FindingSchema) }) })`
 
 **Output to state:**
 - `state.testingFindings` — array of `Finding`
@@ -136,9 +177,12 @@ Evaluate the test strategy and test maturity of the project.
 Assess how ready the application is for reliable deployment and operation.
 
 **Input from state:**
-- `state.inventory.pipelineFiles` (read and injected)
-- `state.inventory.dockerFiles` (read and injected)
-- `state.inventory.configFiles` (read and injected)
+- `state.inventory.pipelineFiles` (read by the agent)
+- `state.inventory.dockerFiles` (read by the agent)
+- `state.inventory.configFiles` (read by the agent)
+
+**LLM call:**
+- `generateObject({ schema: z.object({ findings: z.array(FindingSchema) }) })`
 
 **Output to state:**
 - `state.operationsFindings` — array of `Finding`
@@ -160,9 +204,12 @@ Assess how ready the application is for reliable deployment and operation.
 Evaluate how understandable and transferable the codebase is to a new team.
 
 **Input from state:**
-- `state.inventory.documentationFiles` (read and injected)
+- `state.inventory.documentationFiles` (read by the agent)
 - `state.inventory.directoryTree`
-- README content
+- README content (read by the agent)
+
+**LLM call:**
+- `generateObject({ schema: z.object({ findings: z.array(FindingSchema) }) })`
 
 **Output to state:**
 - `state.documentationFindings` — array of `Finding`
@@ -186,6 +233,9 @@ Merge all specialist findings into a unified, deduplicated risk list with severi
 **Input from state:**
 - All `*Findings` arrays from specialist agents
 
+**LLM call:**
+- `generateObject({ schema: z.object({ risks: z.array(RiskSchema) }) })`
+
 **Output to state:**
 - `state.risks` — array of `Risk`
 
@@ -207,6 +257,9 @@ Translate the risk list into a concrete, prioritised action plan for stabilising
 
 **Input from state:**
 - `state.risks`
+
+**LLM call:**
+- `generateObject({ schema: StabilisationPlanSchema })`
 
 **Output to state:**
 - `state.stabilisationPlan`
@@ -231,6 +284,9 @@ Recommend how the codebase and ways of working should evolve to support effectiv
 - `state.risks`
 - `state.stabilisationPlan`
 
+**LLM call:**
+- `generateObject({ schema: z.object({ recommendations: z.array(EnablementRecommendationSchema) }) })`
+
 **Output to state:**
 - `state.enablementRecommendations`
 
@@ -247,17 +303,27 @@ Recommend how the codebase and ways of working should evolve to support effectiv
 
 **File:** `src/agents/reporting.ts`
 
+**Signature:**
+```typescript
+async function runReportingAgent(state: WorkflowState, outputDir: string): Promise<void>
+```
+
 **Responsibility:**
-Generate the final report in Markdown format for both technical and business audiences.
+Render the final report in Markdown and write it to disk. Markdown is the only output format in v1 (see [ADR-0011](docs/ADR/0011-markdown-only-report-output.md)).
+
+**Implementation:**
+- Calls the pure renderer `renderReport(state)` from `reporting/markdown.ts`.
+- Optionally calls `generateObject()` to produce concise executive and technical summaries from the consolidated state. If this LLM call fails, the agent falls back to a deterministic summary derived from `state` so the report is always written.
+- Writes `<outputDir>/report.md`.
 
 **Input from state:**
-- All of `WorkflowState`
+- All of `WorkflowState`, including `state.agentErrors`.
 
 **Output to state:**
-- `state.report`
+- `state.report` — `FinalReport` with `markdownPath`, `generatedAt`, and the executive/technical summaries.
 
 **Output to disk:**
-- `<output-dir>/report.md`
+- `<outputDir>/report.md`
 
 **Report sections:**
 1. Executive Summary
@@ -267,3 +333,5 @@ Generate the final report in Markdown format for both technical and business aud
 5. Stabilisation Plan
 6. AI Enablement Recommendations
 7. Technical Appendix (raw findings)
+
+When agents have failed (`state.agentErrors` is non-empty), the renderer adds a "Known limitations of this report" notice listing the affected sections.
