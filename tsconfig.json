@@ -12,8 +12,10 @@
     "declarationMap": true,
     "sourceMap": true,
     "esModuleInterop": false,
+    "ignoreDeprecations": "6.0",
     "forceConsistentCasingInFileNames": true,
-    "skipLibCheck": true
+    "skipLibCheck": true,
+    "types": ["node"]
   },
   "include": ["src", "reporting", "tests"],
   "exclude": ["node_modules", "dist", "coverage"]
